@@ -149,6 +149,8 @@ def main(argv):
     for grid in grids:
         if len(grid) != 81:
             raise SystemExit("grid is not 81 digits")
+        if not all("0" <= ch <= "9" for ch in grid):
+            raise SystemExit("grid holds a non-digit")
         out.append(_solve_one(grid))
     os.makedirs(os.path.dirname(out_path) or ".", exist_ok=True)
     with open(out_path, "w", encoding="utf-8", newline="\n") as f:
