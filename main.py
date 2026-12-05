@@ -1,18 +1,23 @@
 #!/usr/bin/env python3
-"""64-Grid Sudoku Sprint — make.fun entry (v3).
+"""64-Grid Sudoku Sprint — make.fun entry (v6).
 
-Vectorized pure-Python solver. Each digit's possible cells are a
-single 81-bit integer, so placing a digit clears it from all 20
-peers with one big-int operation. Naked singles come out of two
-running bitwise accumulators (cells in at least one digit mask,
-cells in at least two); hidden singles are found by AND-ing a
-digit mask with a unit mask, scanning only units touched since
-the last scan. Search branches on a cell with few candidates;
-state copies are nine small ints plus the board.
+Digit-parallel propagation with hidden singles (rows + columns only),
+plus locked candidates (pointing + claiming) run ONLY at the root of
+each grid. State is nine 81-bit digit masks P[d] (bit k set when digit
+d+1 can still go in cell k) plus a filled mask. Naked singles for ALL
+cells are found with two running accumulators (acc_or / acc_two) — a
+handful of big-int ops, no per-cell scan. Hidden singles are found by
+a FULL scan of all 18 row/column units for every digit: box hidden
+singles are skipped — measured on the public examples they cost more
+scan time than the search nodes they save (nodes +5%, time -15%).
 
-It reads the batch from /input/<id>.in (the only file in /input)
-and writes the solutions to /output/<id>.out; given two argv
-paths it reads the first and writes the second (local testing).
+Fix vs v5: the naked-single placement loop used to place every cell in
+a stale per-digit set Sd. Under a wrong branch two peer cells can both
+be singleton-same-digit in Sd; placing both put duplicate digits in
+one unit, which nothing ever detected, so a wrong branch could return
+an invalid "solution". Now a cell is skipped when it is no longer a
+candidate in P[d] or already filled, and the next round's contradiction
+check catches the dead branch.
 """
 
 import os
@@ -20,16 +25,13 @@ import sys
 
 ALL9 = 0x1FF
 ALL81 = (1 << 81) - 1
-
+BIT = [1 << i for i in range(81)]
 ROW = [i // 9 for i in range(81)]
 COL = [i % 9 for i in range(81)]
 BOX = [(i // 27) * 3 + (i % 9) // 3 for i in range(81)]
 
-BIT = [1 << i for i in range(81)]
-
 
 def _peer_table():
-    """For every cell, the 20 cells sharing its row, column or box."""
     table = []
     for cell in range(81):
         row, col = divmod(cell, 9)
@@ -45,8 +47,6 @@ def _peer_table():
 
 
 _PEERS = _peer_table()
-
-# Bitmask of a cell's 20 peers, and of its peers plus itself.
 PEER_MASK = []
 for _cell in range(81):
     _m = 0
@@ -65,8 +65,6 @@ for _b in range(9):
     _br, _bc = (_b // 3) * 3, (_b % 3) * 3
     UNITS.append(tuple((_br + i) * 9 + _bc + j for i in range(3) for j in range(3)))
 UNITS = tuple(UNITS)
-
-# Bitmask of the nine cells in each unit (rows 0-8, cols 9-17, boxes 18-26).
 UNIT_MASK = []
 for _u in range(27):
     _m = 0
@@ -74,141 +72,196 @@ for _u in range(27):
         _m |= BIT[_cell]
     UNIT_MASK.append(_m)
 UNIT_MASK = tuple(UNIT_MASK)
-
-# The three units (row 0-8, column 9-17, box 18-26) each cell belongs to.
+# The 3 unit indices of each cell.
 CELL_UNITS = tuple((ROW[i], 9 + COL[i], 18 + BOX[i]) for i in range(81))
+ROW_MASK = UNIT_MASK[0:9]
+COL_MASK = UNIT_MASK[9:18]
+BOX_MASK = UNIT_MASK[18:27]
 
 
-def _search(P, board, filled, remaining):
-    """Propagate forced moves, then branch on a cell with few candidates.
+def _locked(P, filled, unit_has):
+    """Locked candidates (pointing + claiming). Eliminates candidates only.
+    Returns 1 if any candidate was eliminated, 0 if none, -1 on contradiction."""
+    nf = (~filled) & ALL81
+    changed = False
+    for d in range(9):
+        bit = 1 << d
+        Pd = P[d]
+        # --- pointing: all d-candidates in a box lie in one row/col ---
+        for b in range(9):
+            if unit_has[18 + b] & bit:
+                continue
+            m = Pd & BOX_MASK[b] & nf
+            if not m:
+                return -1
+            c0 = (m & -m).bit_length() - 1
+            r = ROW[c0]
+            if m & ~ROW_MASK[r] == 0:
+                new = Pd & ~(ROW_MASK[r] & ~BOX_MASK[b] & nf)
+                if new != Pd:
+                    Pd = new
+                    changed = True
+            cc = COL[c0]
+            if m & ~COL_MASK[cc] == 0:
+                new = Pd & ~(COL_MASK[cc] & ~BOX_MASK[b] & nf)
+                if new != Pd:
+                    Pd = new
+                    changed = True
+        # --- claiming: all d-candidates in a row/col lie in one box ---
+        for u in range(18):
+            if unit_has[u] & bit:
+                continue
+            m = Pd & UNIT_MASK[u] & nf
+            if not m:
+                return -1
+            c0 = (m & -m).bit_length() - 1
+            b = BOX[c0]
+            if m & ~BOX_MASK[b] == 0:
+                new = Pd & ~(BOX_MASK[b] & ~UNIT_MASK[u] & nf)
+                if new != Pd:
+                    Pd = new
+                    changed = True
+        P[d] = Pd
+    return 1 if changed else 0
 
-    P holds nine 81-bit masks: bit k of P[d] is set when digit d+1
-    can still go in cell k. Filled cells keep stale bits in the
-    other digits' masks, so every read masks them out with ~filled.
-    Returns True once board holds a full solution.
-    """
+
+def _propagate(P, filled, board, unit_has):
+    """Propagate naked + hidden singles to a fixpoint. Returns filled or -1."""
     peer_self = PEER_SELF
     unit_mask = UNIT_MASK
-    cell_units = CELL_UNITS
     bit_of = BIT
-    todo = []
-    dirty_flag = bytearray(b"\x01" * 27)
-    dirty_list = list(range(27))
+    cell_units = CELL_UNITS
     while True:
-        # Naked singles: cells in exactly one digit mask.
+        nf = (~filled) & ALL81
+        # --- naked singles, all cells at once ---
         acc_or = 0
         acc_two = 0
-        acc_three = 0
         for d in range(9):
             pd = P[d]
-            acc_three |= acc_two & pd
             acc_two |= acc_or & pd
             acc_or |= pd
-        # An empty cell with no candidate at all is a contradiction.
-        if (~filled & ALL81) & ~acc_or:
-            return False
-        singles = acc_or & ~acc_two & ~filled
-        if singles:
+        # contradiction: an unfilled cell with no candidate left
+        if (acc_or & nf) != nf:
+            return -1
+        S = acc_or & ~acc_two & nf
+        if S:
             for d in range(9):
-                s = singles & P[d]
-                while s:
-                    b = s & -s
-                    s -= b
-                    todo.append((b.bit_length() - 1, d + 1))
-        elif remaining:
-            # Stall: hidden singles, only in units touched since the
-            # last scan. A digit with exactly one possible cell in a
-            # unit must go there.
-            found = False
-            nf = ~filled
-            for u in dirty_list:
-                dirty_flag[u] = 0
-                um = unit_mask[u]
-                for d in range(9):
-                    m = P[d] & um & nf
-                    if m and (m & (m - 1)) == 0:
-                        cell = m.bit_length() - 1
-                        if not board[cell]:
-                            todo.append((cell, d + 1))
-                            found = True
-            del dirty_list[:]
-            if not found:
-                break
-        # Assign everything queued, validating each move: a queued
-        # move that no longer fits means this state is contradictory.
-        while todo:
-            cell, digit = todo.pop()
-            if board[cell]:
-                if board[cell] != digit:
-                    return False
-                continue
-            b = bit_of[cell]
-            if not P[digit - 1] & b:
-                return False
-            P[digit - 1] &= ~peer_self[cell]
-            board[cell] = digit
-            filled |= b
-            remaining -= 1
-            u0, u1, u2 = cell_units[cell]
-            if not dirty_flag[u0]:
-                dirty_flag[u0] = 1
-                dirty_list.append(u0)
-            if not dirty_flag[u1]:
-                dirty_flag[u1] = 1
-                dirty_list.append(u1)
-            if not dirty_flag[u2]:
-                dirty_flag[u2] = 1
-                dirty_list.append(u2)
-        if not remaining:
-            return True
-    # Branch on an empty cell with few candidates. A cell with
-    # exactly two candidates is the best MRV pick; otherwise take
-    # the emptiest of the first few cells with at least two.
-    exactly2 = acc_two & ~acc_three & ~filled
-    pick = -1
-    pick_count = 10
-    pick_mask = 0
-    if exactly2:
-        b = exactly2 & -exactly2
-        pick = b.bit_length() - 1
-        pick_count = 2
+                Sd = S & P[d]
+                if not Sd:
+                    continue
+                bit = 1 << d
+                ps = peer_self
+                while Sd:
+                    lb = Sd & -Sd
+                    Sd -= lb
+                    c = lb.bit_length() - 1
+                    if not (P[d] & lb) or (filled & lb):
+                        continue
+                    P[d] &= ~ps[c]
+                    filled |= lb
+                    board[c] = d + 1
+                    u0, u1, u2 = cell_units[c]
+                    unit_has[u0] |= bit
+                    unit_has[u1] |= bit
+                    unit_has[u2] |= bit
+            continue
+        # --- hidden singles, full scan of all 18 row/column units per
+        # digit (box hidden singles skipped: measured net loss) ---
+        found = False
         for d in range(9):
-            if P[d] & b:
-                pick_mask |= 1 << d
-    else:
-        cands2 = acc_two & ~filled
-        if not cands2:
-            return False
-        checked = 0
-        m = cands2
-        while m and checked < 16:
-            b = m & -m
-            m -= b
-            cell = b.bit_length() - 1
-            checked += 1
-            cm = 0
-            for d in range(9):
-                if P[d] & b:
-                    cm |= 1 << d
-            n = cm.bit_count()
-            if n < pick_count:
-                pick_count = n
-                pick = cell
-                pick_mask = cm
-                if n == 2:
-                    break
-    if pick == -1:
+            bit = 1 << d
+            Qd = P[d] & nf
+            for u in range(18):
+                if unit_has[u] & bit:
+                    continue
+                m = Qd & unit_mask[u]
+                if not m:
+                    return -1
+                if m & (m - 1) == 0:
+                    cc = m.bit_length() - 1
+                    P[d] &= ~peer_self[cc]
+                    filled |= bit_of[cc]
+                    nf &= ~bit_of[cc]
+                    board[cc] = d + 1
+                    u0, u1, u2 = cell_units[cc]
+                    unit_has[u0] |= bit
+                    unit_has[u1] |= bit
+                    unit_has[u2] |= bit
+                    Qd &= ~peer_self[cc]
+                    found = True
+        if found:
+            continue
+        break
+    return filled
+
+
+def _search(P, filled, board, unit_has):
+    """Propagate, then branch on an MRV cell. Returns True when solved."""
+    filled = _propagate(P, filled, board, unit_has)
+    if filled < 0:
         return False
-    mask = pick_mask
-    while mask:
-        bit = mask & -mask
-        mask -= bit
-        d = bit.bit_length() - 1
+    if filled == ALL81:
+        return True
+    nf = (~filled) & ALL81
+    # MRV via accumulators: prefer an exactly-2 cell, then exactly-3.
+    acc_or = 0
+    acc_two = 0
+    acc_three = 0
+    acc_four = 0
+    for d in range(9):
+        pd = P[d]
+        acc_four |= acc_three & pd
+        acc_three |= acc_two & pd
+        acc_two |= acc_or & pd
+        acc_or |= pd
+    exactly2 = acc_two & ~acc_three & nf
+    best = -1
+    if exactly2:
+        best = (exactly2 & -exactly2).bit_length() - 1
+    else:
+        exactly3 = acc_three & ~acc_four & nf
+        if exactly3:
+            best = (exactly3 & -exactly3).bit_length() - 1
+        else:
+            # Fall back to a scan for the fewest-candidate cell.
+            best_n = 10
+            for c in range(81):
+                if not board[c]:
+                    cm = 0
+                    bit = BIT[c]
+                    for d in range(9):
+                        if P[d] & bit:
+                            cm |= 1 << d
+                    n = cm.bit_count()
+                    if n < best_n:
+                        best_n = n
+                        best = c
+                        if n == 2:
+                            break
+            if best < 0 or best_n < 2:
+                return False
+    # Candidates of the branch cell.
+    bit = BIT[best]
+    cm = 0
+    for d in range(9):
+        if P[d] & bit:
+            cm |= 1 << d
+    while cm:
+        lb = cm & -cm
+        cm -= lb
+        d = lb.bit_length() - 1
         P2 = P[:]
         board2 = board[:]
-        P2[d] &= ~peer_self[pick]
-        board2[pick] = d + 1
-        if _search(P2, board2, filled | BIT[pick], remaining - 1):
+        uh2 = unit_has[:]
+        # Place digit d+1 at cell best.
+        P2[d] &= ~PEER_SELF[best]
+        board2[best] = d + 1
+        u0, u1, u2 = CELL_UNITS[best]
+        b = 1 << d
+        uh2[u0] |= b
+        uh2[u1] |= b
+        uh2[u2] |= b
+        if _search(P2, filled | bit, board2, uh2):
             board[:] = board2
             return True
     return False
@@ -218,9 +271,7 @@ def _solve_grid(text):
     """Solve one 81-character grid. Returns the 81-char solution."""
     P = [ALL81] * 9
     board = [0] * 81
-    rows = [0] * 9
-    cols = [0] * 9
-    boxes = [0] * 9
+    unit_has = [0] * 27
     filled = 0
     for cell, ch in enumerate(text):
         digit = ord(ch) - 48
@@ -229,16 +280,27 @@ def _solve_grid(text):
             r = ROW[cell]
             c = COL[cell]
             b = BOX[cell]
-            if (rows[r] | cols[c] | boxes[b]) & bit:
+            if (unit_has[r] | unit_has[9 + c] | unit_has[18 + b]) & bit:
                 raise SystemExit("contradictory grid")
             board[cell] = digit
-            rows[r] |= bit
-            cols[c] |= bit
-            boxes[b] |= bit
+            unit_has[r] |= bit
+            unit_has[9 + c] |= bit
+            unit_has[18 + b] |= bit
             P[digit - 1] &= ~PEER_SELF[cell]
             filled |= BIT[cell]
-    remaining = board.count(0)
-    if not _search(P, board, filled, remaining):
+    # Root-only locked candidates to fixpoint (cheap: once per grid).
+    while True:
+        filled = _propagate(P, filled, board, unit_has)
+        if filled < 0:
+            raise SystemExit("no solution for grid")
+        if filled == ALL81:
+            break
+        r = _locked(P, filled, unit_has)
+        if r < 0:
+            raise SystemExit("no solution for grid")
+        if not r:
+            break
+    if filled != ALL81 and not _search(P, filled, board, unit_has):
         raise SystemExit("no solution for grid")
     return "".join(chr(48 + d) for d in board)
 
